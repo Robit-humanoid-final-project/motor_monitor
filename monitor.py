@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Observe IK commands only. No motor port, publisher or service calls."""
+"""Observe commands and feedback. No motor port, publisher or service calls."""
 import csv
 import math
 import sys
@@ -10,11 +10,11 @@ from pathlib import Path
 
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
-from dynamixel_hardware_msgs.msg import DynamixelControlMsgs
+from dynamixel_hardware_msgs.msg import DynamixelControlMsgs, MotorTelemetry
 from PyQt5.QtCore import Qt, QTimer, QPointF
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QDoubleSpinBox, QTableWidget, QTableWidgetItem, QHeaderView)
+    QComboBox, QLabel, QPushButton, QDoubleSpinBox, QTableWidget, QTableWidgetItem, QHeaderView)
 
 IDS = range(10, 23)
 
@@ -48,13 +48,13 @@ class Monitor(QWidget):
         super().__init__()
         self.demo = demo
         self.setWindowTitle('ROBIT  /  Motor Monitor')
-        self.resize(980, 680)
+        self.resize(1490, 710)
         self.setStyleSheet('QWidget{background:#0b1c2b;color:#e1edf6;font-size:14px}'
             'QPushButton,QDoubleSpinBox,QHeaderView::section{background:#23445c;padding:6px;border:0}'
             'QPushButton:hover{background:#326686} QTableWidget{gridline-color:#23445c}')
         layout = QVBoxLayout(self)
         heading = QLabel(('DEMO   •   가상 데이터' if demo else 'LIVE   •   /dynamixel_control')
-                         + '     |     목표 각도 명령   ·   ID 10–22')
+                         + '     |     명령과 모터 실측   ·   ID 10–22')
         heading.setStyleSheet('font-size:19px;font-weight:bold;color:#51dfce;padding:8px')
         layout.addWidget(heading)
         bar = QHBoxLayout()
@@ -65,38 +65,50 @@ class Monitor(QWidget):
         self.threshold.setValue(5)
         self.threshold.setSuffix(' °')
         bar.addWidget(self.threshold)
+        self.metric = QComboBox()
+        self.metric.addItems(['명령 °','내부 목표 °','실제 °','전류 mA','전압 V','추종 오차 °'])
+        self.metric.currentIndexChanged.connect(self.clear_graph)
+        bar.addWidget(self.metric)
         bar.addStretch()
         self.record = QPushButton('CSV 기록 시작')
         self.record.clicked.connect(self.toggle)
-        reset = QPushButton('최대값 초기화')
+        reset = QPushButton('극값 초기화')
         reset.clicked.connect(self.reset)
         bar.addWidget(reset)
         bar.addWidget(self.record)
         self.status = QLabel()
         layout.addWidget(self.status)
-        self.table = QTableWidget(13, 6)
-        self.table.setHorizontalHeaderLabels(['ID','목표 °','|Δ| °','최대 |Δ| °','최대 시 Δt ms','최근 5초 · 행별 자동 축척'])
+        self.table = QTableWidget(13, 15)
+        self.table.setHorizontalHeaderLabels(['ID','명령 °','|Δ| °','최대 Δ °','Δt ms',
+            '내부 목표 °','실제 °','오차 °','전류 mA','최대 |mA|','전압 V','최저 V','온도 °C','오류','최근 5초'])
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionMode(QTableWidget.NoSelection)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setDefaultSectionSize(89)
+        self.table.setColumnWidth(0, 45)
+        self.table.setColumnWidth(14, 205)
         self.traces = []
         for i, mid in enumerate(IDS):
-            for j in range(5):
+            for j in range(14):
                 item = QTableWidgetItem(str(mid) if not j else '—')
                 item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(i,j,item)
             trace = Trace()
             self.traces.append(trace)
-            self.table.setCellWidget(i,5,trace)
+            self.table.setCellWidget(i,14,trace)
         layout.addWidget(self.table)
         self.event = QLabel()
-        self.path = QLabel('실제 관절각은 측정하지 않습니다. 주황색은 기준 이상인 변화입니다.')
+        self.path = QLabel('오차 = 내부 목표 − 실제. 그래프는 행별 자동 축척. 주황색은 명령 급변 또는 오류입니다.')
         self.path.setWordWrap(True)
         layout.addWidget(self.event)
         layout.addWidget(self.path)
         self.file = self.last = None
+        self.feedback = {}
+        self.rx = None
+        self.health = QLabel()
+        layout.addWidget(self.health)
         self.invalid = 0
         self.start = time.monotonic()
         self.reset()
@@ -105,6 +117,8 @@ class Monitor(QWidget):
         self.timer.start(50)
 
     def reset(self):
+        self.high = {}
+        self.low = {}
         self.peaks = [(0,0)]*13
         self.event.setText('최근 급변 기록 없음')
 
@@ -118,16 +132,66 @@ class Monitor(QWidget):
             folder = Path.home()/'motor_monitor_logs'
             folder.mkdir(exist_ok=True)
             name = ('demo_' if self.demo else 'live_') + datetime.now().strftime('%Y%m%d_%H%M%S_%f.csv')
-            self.file = (folder/name).open('x', newline='', buffering=1)
+            self.file = (folder/name).open('x', newline='', buffering=65536)
             self.writer = csv.writer(self.file)
-            self.writer.writerow(['unix_s','dt_ms','threshold_deg','alert_ids']+
-                                 [f'id{i}_deg' for i in IDS]+[f'id{i}_delta_deg' for i in IDS])
+            self.writer.writerow(['unix_s','monotonic_ns','source','read_ros_ns','id',
+                'command_deg','delta_deg','dt_ms','alert','goal_deg','actual_deg','error_deg',
+                'current_ma','voltage_v','temperature_c','error_status','velocity_rad_s'])
             self.path.setText(str(folder/name))
             self.record.setText('기록 종료')
         except OSError as err:
             self.path.setText(str(err))
             if self.file:
                 self.toggle()
+
+    def clear_graph(self):
+        for tr in self.traces:
+            tr.points.clear()
+
+    def log_rows(self, rows):
+        if self.file:
+            try:
+                self.writer.writerows(rows)
+                self.file.flush()
+            except OSError as err:
+                self.toggle()
+                self.path.setText(str(err))
+
+    def telemetry(self, msg):
+        fields = (msg.goal_rad, msg.position_rad, msg.current_ma, msg.voltage_v,
+                  msg.temperature_c, msg.error_status, msg.velocity_rad_s)
+        if (not msg.ids or len(set(msg.ids)) != len(msg.ids)
+                or any(len(f) != len(msg.ids) for f in fields)):
+            self.feedback.clear()
+            self.rx = None
+            self.invalid += 1
+            return
+        stamp = msg.header.stamp
+        self.update_feedback(zip(msg.ids, *fields), stamp.sec*10**9 + stamp.nanosec)
+
+    def update_feedback(self, samples, stamp):
+        now = time.monotonic()
+        prefix = [time.time(), time.monotonic_ns(), 'motor', stamp]
+        self.feedback = {}
+        rows = []
+        for mid, g, a, current, volts, temp, err, speed in samples:
+            if mid not in IDS:
+                continue
+            goal, actual = math.degrees(g), math.degrees(a)
+            diff = goal - actual
+            if math.isfinite(current):
+                self.high[mid] = max(self.high.get(mid, 0), abs(current))
+            self.low[mid] = min(self.low.get(mid, volts), volts)
+            self.feedback[mid] = (goal, actual, diff, current, self.high.get(mid, math.nan),
+                                  volts, self.low[mid], temp, err)
+            k = self.metric.currentIndex()
+            value = (None, goal, actual, current, volts, diff)[k]
+            if k and math.isfinite(value):
+                self.traces[mid-10].points.append((now, value, bool(err)))
+            rows.append(prefix + [mid, '', '', '', '', goal, actual, diff, current,
+                                  volts, temp, err, speed])
+        self.rx = now if self.feedback else None
+        self.log_rows(rows)
 
     def receive(self, msg):
         self.sample([math.degrees(m.goal_position) for m in msg.motor_control])
@@ -149,30 +213,41 @@ class Monitor(QWidget):
                 self.peaks[i] = (d,self.dt)
             if d >= limit:
                 alerts.append(str(i+10))
-            self.traces[i].points.append((now,values[i],d>=limit))
+            if self.metric.currentIndex() == 0:
+                self.traces[i].points.append((now,values[i],d>=limit))
         if alerts:
             self.event.setText(f'최근 급변   {datetime.now():%H:%M:%S.%f}   ID {", ".join(alerts)}   |   최대 {max(self.delta):.2f}°   /   {self.dt:.1f} ms')
-        if self.file:
-            try:
-                self.writer.writerow([time.time(),self.dt,limit,' '.join(alerts)]+values+self.delta)
-            except OSError as err:
-                self.toggle()
-                self.path.setText(str(err))
+        prefix = [time.time(), time.monotonic_ns(), 'command', '']
+        self.log_rows([prefix + [mid, values[i], self.delta[i], self.dt,
+                       int(self.delta[i] >= limit)] + ['']*8 for i, mid in enumerate(IDS)])
 
     def refresh(self):
         now = time.monotonic()
-        if self.last is None:
-            if not self.invalid:
-                self.status.setText('명령 수신 대기 중')
-            return
-        age = now-self.last
-        state = '수신 중' if age < .5 else '수신 중단'
-        self.status.setText(f'{state}   •   최근 수신 {age:.2f}초 전   |   Δt {self.dt:.1f} ms   |   형식 오류 {self.invalid}회')
+        live = self.last is not None and now-self.last < .5
+        fresh = self.rx is not None and now-self.rx < .5
+        cmd = f'명령 Δt {self.dt:.1f} ms' if live else '명령 대기 또는 중단'
+        self.status.setText(f'{cmd}   |   형식 오류 {self.invalid}회')
+        info = (f'실측 {len(self.feedback)}/13  •  {now-self.rx:.3f}초 전'
+                if fresh else '실측 대기 또는 중단  •  /motor_telemetry 및 status_every 확인')
+        self.health.setText(info)
+        for i, mid in enumerate(IDS):
+            vals = self.feedback.get(mid) if fresh else None
+            for j in range(5,14):
+                item = self.table.item(i,j)
+                v = vals[j-5] if vals else math.nan
+                item.setText('—' if not math.isfinite(v) else
+                             (f'0x{v:02X}' if j == 13 else f'{v:.2f}'))
+                item.setForeground(QColor('#ff865f' if vals and vals[-1] else '#e1edf6'))
+            if not live:
+                for j in (1,2):
+                    self.table.item(i,j).setText('—')
         for i,tr in enumerate(self.traces):
             while tr.points and tr.points[0][0] < now-5:
                 tr.points.popleft()
             tr.now = now
             tr.update()
+            if not live:
+                continue
             for j,v in enumerate((self.values[i], self.delta[i], *self.peaks[i]),1):
                 item = self.table.item(i,j)
                 item.setText(f'{v:.2f}')
@@ -181,6 +256,11 @@ class Monitor(QWidget):
     def simulate(self):
         t = time.monotonic()-self.start
         self.sample([10*math.sin(t*2+i*.3)+(18 if i==14 and 2<t%5<3 else 0) for i in IDS])
+
+
+        self.update_feedback(((mid, math.radians(v), math.radians(v-1),
+            500*math.sin(t*2+mid), 12+.2*math.sin(t), 32, 0, 0)
+            for mid,v in zip(IDS,self.values)), '')
 
 
 def main():
@@ -196,6 +276,8 @@ def main():
         node = rclpy.create_node('motor_monitor')
         node.create_subscription(DynamixelControlMsgs, '/dynamixel_control',
                                  window.receive, qos_profile_sensor_data)
+        node.create_subscription(MotorTelemetry, '/motor_telemetry',
+                                 window.telemetry, qos_profile_sensor_data)
         def poll():
             if rclpy.ok():
                 rclpy.spin_once(node, timeout_sec=0)

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.8)
+project(motor_monitor)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS monitor.py DESTINATION lib/${PROJECT_NAME} RENAME motor_monitor)
+ament_package()
